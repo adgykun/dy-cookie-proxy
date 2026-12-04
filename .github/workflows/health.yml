@@ -39,6 +39,7 @@ on:
 
 permissions:
   contents: read
+  actions: read   # notify-daily.sh 查今天的失败 run 需要
 
 jobs:
   probe:
@@ -143,6 +144,7 @@ jobs:
         continue-on-error: true
         env:
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           V="${{ steps.probe.outputs.verdict }}"
           BW="${{ steps.bindings.outputs.binding_warn }}"
@@ -163,4 +165,4 @@ jobs:
           BACKEND：${KW:+缺失}${KW:-正常}
           时间：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
           日志：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          bash notify.sh "❌ dy-cookie-proxy 健康检查失败" "$BODY"
+          bash notify-daily.sh "❌ dy-cookie-proxy 健康检查失败" "$BODY"
