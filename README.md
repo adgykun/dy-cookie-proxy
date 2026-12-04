@@ -95,15 +95,17 @@ wrangler deploy
 
 | 组件 | 位置 | 作用 |
 |---|---|---|
-| `cookie_server.py` | 华为云 `183.87.144.66:8766` | Playwright 打开抖音、取 Cookie、缓存登录态 |
+| `cookie_server.py` | 自有服务器 `HOST:8766` | Playwright 打开抖音、取 Cookie、缓存登录态 |
 | 面板页 | GitHub Pages | 用户在手机上点的那个界面 |
 | **本 Worker** | Cloudflare | HTTPS 代理 + 限流 |
+
+> 后端的具体地址用 `BACKEND` secret 注入，不写进仓库。
 
 后端的实现要点（供参考，不在本仓库）：
 
 - 用 `launch_persistent_context` 把登录态写到磁盘，重启后不用重新扫码
 - `/api/get_cookie` 直接读缓存文件，1-3 秒返回（对比重新登录要 15-30 秒）
-- 只支持短信验证码登录，没有二维码（用户明确不要二维码）
+- 只支持短信验证码登录，没有二维码
 
 ## 出问题怎么查
 
@@ -111,7 +113,7 @@ wrangler deploy
 
 **一直 429**：KV 里 `rl:start:<你的IP>:<今天>` 的计数超了。等北京时间过零点，或者让运维清掉那个键。
 
-**502 / backend_unreachable**：华为云后端没起来。检查 `cookie_server.py` 进程，以及华为云安全组有没有放行 8766 端口（80/443 当时是关着的）。
+**502 / backend_unreachable**：后端服务没起来。检查 `cookie_server.py` 进程，以及服务器安全组有没有放行对应端口（80/443 当时是关着的，用的是 8766）。
 
 **拿到的 Cookie 无效**：后端缓存的登录态过期了。用面板重新走一次短信登录，缓存会刷新。
 
