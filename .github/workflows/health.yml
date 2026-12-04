@@ -4,31 +4,36 @@ name: health
 # dy-cookie-proxy 健康检查
 #
 # 这个 Worker 跑在 Cloudflare 上，是被动代理 —— 没有定时任务，
-# 所以它出问题不会主动告诉你。用这个 workflow 定期探一下。
+# 出问题不会主动告诉你。用这个 workflow 定期查一下。
 #
-# 检查的是什么：
-#   GET /health 会先过限流，再代理到后端。
-#   所以返回 200 意味着「Worker 活着 且 后端也活着」。
+# ===============================================================
+# 为什么用 Cloudflare API 而不是 HTTP 探测
+# ===============================================================
 #
-# 什么情况算故障：
-#   502 / 503 / 超时        → 后端挂了
-#   404                     → Worker 被删了或路由改了
-#   其他 5xx                → Worker 内部错误
+# 最初用 curl 探 /health，结果 GitHub Actions 拿到 403。
+# 排查发现 403 不是 Worker 的问题：
+#   · 可能是 Cloudflare 的 Bot Fight Mode 拦了 CI 的 IP
+#   · 也可能是后端（nginx）对非浏览器 UA 返回 403
+# 两种情况都不代表服务真的挂了，但这种探测会天天误报。
 #
-# 什么情况不算故障：
-#   429                     → 限流。说明 Worker 和 KV 都正常，
-#                             只是这个 IP 今天请求太多了。
+# 而 workers.dev 域名在某些网络环境（比如国内）根本连不上，
+# 探测失败也说明不了问题。
 #
-# 频率：每小时一次
-#   限流是每 IP 每天 200 次（api 类型），24 次远低于上限。
+# 所以改成查控制面：Worker 还在不在、绑定还在不在。
+# 这是 Cloudflare API，不受 WAF 和网络策略影响。
+#
+# 代价：只能确认「部署着」，不能确认「能正常代理」。
+# 业务可用性要靠实际请求发现问题 —— 那个由使用方感知。
 #
 # 需要的 Secrets：
-#   FEISHU_WEBHOOK   失败时通知
-#   PROXY_URL        要探测的地址，默认下面这个
+#   CF_API_TOKEN      Cloudflare API Token（Workers Scripts:Read）
+#   CF_ACCOUNT_ID     账号 ID
+#   FEISHU_WEBHOOK    失败时通知
 # ===============================================================
 
 on:
   schedule:
+    # 每小时一次。Worker 是被动的，不需要高频检查
     - cron: '23 * * * *'
   workflow_dispatch:
 
@@ -44,59 +49,94 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 探测 /health
+      - name: 检查 Worker 是否还在
         id: probe
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
         run: |
-          URL="${{ secrets.PROXY_URL }}"
-          [ -z "$URL" ] && URL="https://dy-cookie-proxy.agguliaib.workers.dev"
-          URL="${URL%/}/health"
+          if [ -z "$CF_API_TOKEN" ] || [ -z "$CF_ACCOUNT_ID" ]; then
+            echo "缺少 CF_API_TOKEN / CF_ACCOUNT_ID"
+            echo "verdict=config_error" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
 
-          echo "探测: $URL"
+          API="https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/workers/scripts"
 
-          # -w 输出状态码和耗时；-o 丢弃正文（正文可能是 HTML 错误页）
-          RESULT=$(curl -sS -m 25 -o /dev/null \
-            -w '%{http_code}|%{time_total}' "$URL" 2>&1) || RESULT="000|0"
+          # 拉 Worker 列表
+          RESP=$(curl -sS -m 30 -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Accept: application/json" "$API" 2>&1) || RESP=""
 
-          CODE="${RESULT%%|*}"
-          TIME="${RESULT##*|}"
+          if [ -z "$RESP" ]; then
+            echo "API 无响应"
+            echo "verdict=api_down" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
 
-          echo "HTTP $CODE  ${TIME}s"
-          echo "code=$CODE" >> "$GITHUB_OUTPUT"
-          echo "time=$TIME" >> "$GITHUB_OUTPUT"
+          # 检查 API 是否返回 success
+          if ! printf '%s' "$RESP" | grep -q '"success"[[:space:]]*:[[:space:]]*true'; then
+            echo "API 返回失败: $(printf '%s' "$RESP" | head -c 300)"
+            echo "verdict=api_error" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
 
-          # 判定
-          if [ "$CODE" = "429" ]; then
-            echo "限流中 —— Worker 和 KV 都正常，只是这个 IP 请求太多"
-            echo "verdict=ok_ratelimited" >> "$GITHUB_OUTPUT"
-          elif [ "$CODE" = "200" ]; then
-            echo "正常"
+          # 找 dy-cookie-proxy
+          if printf '%s' "$RESP" | grep -q '"id"[[:space:]]*:[[:space:]]*"dy-cookie-proxy"'; then
+            echo "✅ Worker 存在"
             echo "verdict=ok" >> "$GITHUB_OUTPUT"
-          elif [ "$CODE" = "000" ]; then
-            echo "连不上（超时或 DNS 失败）"
-            echo "verdict=down" >> "$GITHUB_OUTPUT"
-          elif [ "$CODE" = "502" ] || [ "$CODE" = "503" ] || [ "$CODE" = "504" ]; then
-            echo "后端不可达 —— Worker 活着但代理失败"
-            echo "verdict=backend_down" >> "$GITHUB_OUTPUT"
           else
-            echo "异常状态码 $CODE"
-            echo "verdict=bad_status" >> "$GITHUB_OUTPUT"
+            echo "❌ Worker 不存在（可能被删了）"
+            echo "verdict=missing" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: 检查绑定是否完整
+        id: bindings
+        if: steps.probe.outputs.verdict == 'ok'
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          API="https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/workers/scripts/dy-cookie-proxy/settings"
+          RESP=$(curl -sS -m 30 -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Accept: application/json" "$API" 2>&1) || RESP=""
+
+          echo "绑定检查:"
+          echo "$RESP" | head -c 800
+
+          # RL KV 绑定是必需的（限流用）
+          if printf '%s' "$RESP" | grep -q '"name"[[:space:]]*:[[:space:]]*"RL"'; then
+            echo "  ✅ RL KV 绑定存在"
+          else
+            echo "  ⚠️ RL KV 绑定缺失 —— 限流会失效"
+            echo "binding_warn=1" >> "$GITHUB_OUTPUT"
+          fi
+
+          # BACKEND 变量是必需的（后端地址）
+          if printf '%s' "$RESP" | grep -q '"name"[[:space:]]*:[[:space:]]*"BACKEND"'; then
+            echo "  ✅ BACKEND 已配"
+          else
+            echo "  ⚠️ BACKEND 缺失 —— 代理会直接抛错"
+            echo "backend_warn=1" >> "$GITHUB_OUTPUT"
           fi
 
       - name: 判定结果
         run: |
           V="${{ steps.probe.outputs.verdict }}"
-          CODE="${{ steps.probe.outputs.code }}"
-          TIME="${{ steps.probe.outputs.time }}"
+          BW="${{ steps.bindings.outputs.binding_warn }}"
+          KW="${{ steps.bindings.outputs.backend_warn }}"
 
-          case "$V" in
-            ok|ok_ratelimited)
-              echo "✅ 通过（$V，HTTP $CODE，${TIME}s）"
-              ;;
-            *)
-              echo "❌ 失败（$V，HTTP $CODE，${TIME}s）"
-              exit 1
-              ;;
-          esac
+          if [ "$V" != "ok" ]; then
+            echo "❌ 失败（$V）"
+            exit 1
+          fi
+
+          if [ -n "$BW" ] || [ -n "$KW" ]; then
+            echo "⚠️ Worker 在，但配置不完整（RL=${BW:-ok} BACKEND=${KW:-ok}）"
+            exit 1
+          fi
+
+          echo "✅ 通过：Worker 存在，绑定完整"
 
       - name: 失败通知
         if: failure()
@@ -105,19 +145,22 @@ jobs:
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
         run: |
           V="${{ steps.probe.outputs.verdict }}"
-          CODE="${{ steps.probe.outputs.code }}"
-          TIME="${{ steps.probe.outputs.time }}"
+          BW="${{ steps.bindings.outputs.binding_warn }}"
+          KW="${{ steps.bindings.outputs.backend_warn }}"
 
           case "$V" in
-            down)          REASON="连不上（超时或 DNS 失败）" ;;
-            backend_down)  REASON="后端不可达，Worker 活着但代理失败" ;;
-            bad_status)    REASON="异常状态码 $CODE" ;;
+            ok)            REASON="绑定不完整（RL KV 或 BACKEND 缺失）" ;;
+            missing)       REASON="Worker 不存在，可能被删除" ;;
+            api_down)      REASON="Cloudflare API 无响应" ;;
+            api_error)     REASON="Cloudflare API 返回失败" ;;
+            config_error)  REASON="缺少 CF_API_TOKEN 或 CF_ACCOUNT_ID" ;;
             *)             REASON="$V" ;;
           esac
 
           BODY="仓库：${{ github.repository }}
           状态：$REASON
-          HTTP：$CODE（${TIME}s）
+          RL 绑定：${BW:+缺失}${BW:-正常}
+          BACKEND：${KW:+缺失}${KW:-正常}
           时间：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
           日志：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           bash notify.sh "❌ dy-cookie-proxy 健康检查失败" "$BODY"
