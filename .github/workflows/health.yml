@@ -1,0 +1,123 @@
+name: health
+
+# ===============================================================
+# dy-cookie-proxy 健康检查
+#
+# 这个 Worker 跑在 Cloudflare 上，是被动代理 —— 没有定时任务，
+# 所以它出问题不会主动告诉你。用这个 workflow 定期探一下。
+#
+# 检查的是什么：
+#   GET /health 会先过限流，再代理到后端。
+#   所以返回 200 意味着「Worker 活着 且 后端也活着」。
+#
+# 什么情况算故障：
+#   502 / 503 / 超时        → 后端挂了
+#   404                     → Worker 被删了或路由改了
+#   其他 5xx                → Worker 内部错误
+#
+# 什么情况不算故障：
+#   429                     → 限流。说明 Worker 和 KV 都正常，
+#                             只是这个 IP 今天请求太多了。
+#
+# 频率：每小时一次
+#   限流是每 IP 每天 200 次（api 类型），24 次远低于上限。
+#
+# 需要的 Secrets：
+#   FEISHU_WEBHOOK   失败时通知
+#   PROXY_URL        要探测的地址，默认下面这个
+# ===============================================================
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 探测 /health
+        id: probe
+        run: |
+          URL="${{ secrets.PROXY_URL }}"
+          [ -z "$URL" ] && URL="https://dy-cookie-proxy.agguliaib.workers.dev"
+          URL="${URL%/}/health"
+
+          echo "探测: $URL"
+
+          # -w 输出状态码和耗时；-o 丢弃正文（正文可能是 HTML 错误页）
+          RESULT=$(curl -sS -m 25 -o /dev/null \
+            -w '%{http_code}|%{time_total}' "$URL" 2>&1) || RESULT="000|0"
+
+          CODE="${RESULT%%|*}"
+          TIME="${RESULT##*|}"
+
+          echo "HTTP $CODE  ${TIME}s"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "time=$TIME" >> "$GITHUB_OUTPUT"
+
+          # 判定
+          if [ "$CODE" = "429" ]; then
+            echo "限流中 —— Worker 和 KV 都正常，只是这个 IP 请求太多"
+            echo "verdict=ok_ratelimited" >> "$GITHUB_OUTPUT"
+          elif [ "$CODE" = "200" ]; then
+            echo "正常"
+            echo "verdict=ok" >> "$GITHUB_OUTPUT"
+          elif [ "$CODE" = "000" ]; then
+            echo "连不上（超时或 DNS 失败）"
+            echo "verdict=down" >> "$GITHUB_OUTPUT"
+          elif [ "$CODE" = "502" ] || [ "$CODE" = "503" ] || [ "$CODE" = "504" ]; then
+            echo "后端不可达 —— Worker 活着但代理失败"
+            echo "verdict=backend_down" >> "$GITHUB_OUTPUT"
+          else
+            echo "异常状态码 $CODE"
+            echo "verdict=bad_status" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 判定结果
+        run: |
+          V="${{ steps.probe.outputs.verdict }}"
+          CODE="${{ steps.probe.outputs.code }}"
+          TIME="${{ steps.probe.outputs.time }}"
+
+          case "$V" in
+            ok|ok_ratelimited)
+              echo "✅ 通过（$V，HTTP $CODE，${TIME}s）"
+              ;;
+            *)
+              echo "❌ 失败（$V，HTTP $CODE，${TIME}s）"
+              exit 1
+              ;;
+          esac
+
+      - name: 失败通知
+        if: failure()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+        run: |
+          V="${{ steps.probe.outputs.verdict }}"
+          CODE="${{ steps.probe.outputs.code }}"
+          TIME="${{ steps.probe.outputs.time }}"
+
+          case "$V" in
+            down)          REASON="连不上（超时或 DNS 失败）" ;;
+            backend_down)  REASON="后端不可达，Worker 活着但代理失败" ;;
+            bad_status)    REASON="异常状态码 $CODE" ;;
+            *)             REASON="$V" ;;
+          esac
+
+          BODY="仓库：${{ github.repository }}
+          状态：$REASON
+          HTTP：$CODE（${TIME}s）
+          时间：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
+          日志：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          bash notify.sh "❌ dy-cookie-proxy 健康检查失败" "$BODY"
