@@ -1,0 +1,25 @@
+name = "dy-cookie-proxy"
+main = "index.js"
+compatibility_date = "2026-11-14"
+
+# ---------------------------------------------------------------
+# KV：按 IP + 自然日计数
+#
+#   wrangler kv namespace create RL
+#   然后把返回的 id 填进来
+# ---------------------------------------------------------------
+[[kv_namespaces]]
+binding = "RL"
+id = "REPLACE_WITH_YOUR_KV_ID"
+
+# ---------------------------------------------------------------
+# 后端地址（必填）
+#
+# 不写默认值：本仓库公开，不应暴露真实服务器地址。
+# 用 secret 注入：
+#
+#   wrangler secret put BACKEND --name dy-cookie-proxy
+#   值形如 http://YOUR_HOST:8766
+# ---------------------------------------------------------------
+[vars]
+# BACKEND = ""    # 用 secret 注入，不要填在这里
