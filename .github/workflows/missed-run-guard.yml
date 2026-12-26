@@ -31,7 +31,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           GUARD_WORKFLOW: "health"
-          GUARD_MAX_GAP_HOURS: "6"
+          GUARD_MAX_GAP_HOURS: "8"
         run: python daily_guard.py
 
       - name: Commit guard state
